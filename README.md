@@ -15,6 +15,10 @@ cmake --build build
 
 The build needs `slangc` on the `PATH`; run the `frameeyeosc` it writes on the headset.
 
+## Face in
+
+`--face-in PORT` makes the Frame the hub: it listens on UDP `PORT` for another tracker's OSC (for example VRCFaceTracking's lower face), drops every address that names an eye (`Eye`, `eye`, `Pupil`), and forwards the rest to `--target` with the Frame's own eyes. The Frame eyes win, and VRChat sees one sender.
+
 ## Licence
 
 MIT; see `LICENSE`.

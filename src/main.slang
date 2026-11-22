@@ -44,6 +44,7 @@ struct Options
     int output;
     int active_type;
     int learn_port;
+    int face_port;
     float lost_at;
 };
 
@@ -52,7 +53,7 @@ int usage()
     log_line(text_of("usage: frameeyeosc [--target HOST[:PORT]] [--prefix /FT] [--source PATH]"));
     log_line(text_of("                   [--output vrchat|etvr|livelink] [--eye-tracking-active bool|float|off]"));
     log_line(text_of("                   [--style reference|anime] [--no-heuristics] [--native] [--steamlink-params]"));
-    log_line(text_of("                   [--learn-port PORT] [--gains FILE] [--lost-at COV]"));
+    log_line(text_of("                   [--learn-port PORT] [--face-in PORT] [--gains FILE] [--lost-at COV]"));
     return 2;
 }
 
@@ -70,6 +71,7 @@ bool parse(int p_argc, uint8_t** p_argv, out Options r_options)
     r_options.output = OUTPUT_VRCHAT;
     r_options.active_type = ACTIVE_BOOL;
     r_options.learn_port = 0;
+    r_options.face_port = 0;
     r_options.lost_at = 0.02;
     for (int i = 1; i < p_argc; i++)
     {
@@ -139,6 +141,13 @@ bool parse(int p_argc, uint8_t** p_argv, out Options r_options)
         else if (text_equals(a, "--learn-port"))
         {
             if (!parse_int(v, r_options.learn_port))
+            {
+                return false;
+            }
+        }
+        else if (text_equals(a, "--face-in"))
+        {
+            if (!parse_int(v, r_options.face_port))
             {
                 return false;
             }
@@ -573,6 +582,35 @@ void drain_learning(int p_fd, inout Driver r_driver, uint8_t* p_scratch, Message
     }
 }
 
+// The Frame owns the eyes: gaze, lids, squint, widen, pupil and the native /tracking/eye addresses.
+// Anything else in the face stream passes through to VRChat.
+bool eye_owned_address(Text p_address)
+{
+    return text_contains(p_address, "Eye") || text_contains(p_address, "eye") || text_contains(p_address, "Pupil");
+}
+// Forwards the face OSC another tracker sends here (--face-in) to the target, minus the eye addresses.
+void drain_face(int p_in, int p_out, uint8_t* p_scratch, Message* p_messages, inout int r_forwarded, inout int r_held_back)
+{
+    for (;;)
+    {
+        int64_t n = recv(p_in, p_scratch, uint64_t(OSC_PACKET), MSG_DONTWAIT);
+        if (n <= 0)
+        {
+            return;
+        }
+        int count = osc_decode_packet(p_scratch, int(n), p_messages, LEARN_BATCH);
+        for (int k = 0; k < count; k++)
+        {
+            if (eye_owned_address(p_messages[k].address))
+            {
+                r_held_back++;
+                continue;
+            }
+            send_message(p_out, p_messages[k], p_scratch);
+            r_forwarded++;
+        }
+    }
+}
 // HOME from the environment block.
 Text home_of(uint8_t** p_envp)
 {
@@ -623,6 +661,17 @@ public export __extern_cpp int main(int argc, uint8_t** argv, uint8_t** envp)
         log_line(t);
         return 1;
     }
+    int face_fd = o.face_port > 0 ? listen_udp(o.face_port) : -1;
+    if (o.face_port > 0 && face_fd < 0)
+    {
+        Text t = text_of("cannot listen on UDP ");
+        text_add_int(t, o.face_port);
+        log_line(t);
+        return 1;
+    }
+    int face_forwarded = 0;
+    int face_held_back = 0;
+    int64_t face_logged_at = now_ms();
     Source eyes;
     eyes.map = (uint8_t*)0;
     bool opened = false;
@@ -668,7 +717,15 @@ public export __extern_cpp int main(int argc, uint8_t** argv, uint8_t** envp)
                     send_message(fd, fe_tracking_active(o.prefix, false), &g_scratch[0]);
                     active = false;
                 }
-                usleep(1000000);
+                // The face keeps flowing while the eyes are away.
+                for (int w = 0; w < (face_fd >= 0 ? 200 : 1); w++)
+                {
+                    if (face_fd >= 0)
+                    {
+                        drain_face(face_fd, fd, &g_scratch[0], &g_learned_batch[0], face_forwarded, face_held_back);
+                    }
+                    usleep(face_fd >= 0 ? 5000 : 1000000);
+                }
                 continue;
             }
             opened = true;
@@ -712,6 +769,22 @@ public export __extern_cpp int main(int argc, uint8_t** argv, uint8_t** envp)
         {
             drain_learning(learn_fd, g_driver, &g_scratch[0], &g_learned_batch[0]);
             driver_adopt(g_driver, now);
+        }
+        if (face_fd >= 0)
+        {
+            drain_face(face_fd, fd, &g_scratch[0], &g_learned_batch[0], face_forwarded, face_held_back);
+            if (now - face_logged_at >= 60000)
+            {
+                Text t = text_of("Face in: forwarded ");
+                text_add_int(t, face_forwarded);
+                text_add(t, " messages, held back ");
+                text_add_int(t, face_held_back);
+                text_add(t, " eye messages in the last minute");
+                log_line(t);
+                face_forwarded = 0;
+                face_held_back = 0;
+                face_logged_at = now;
+            }
         }
         if (g_dropped > 0 && now - dropped_logged_at >= 60000)
         {

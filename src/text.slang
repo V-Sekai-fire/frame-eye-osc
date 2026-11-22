@@ -164,6 +164,19 @@ public bool text_starts_with(Text p_text, int p_from, NativeString p_prefix)
     return true;
 }
 
+public bool text_contains(Text p_text, NativeString p_needle)
+{
+    int n = p_needle.getLength();
+    for (int from = 0; from + n <= p_text.size; from++)
+    {
+        if (text_starts_with(p_text, from, p_needle))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 public bool text_ends_with(Text p_text, NativeString p_suffix)
 {
     int n = p_suffix.getLength();
